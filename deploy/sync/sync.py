@@ -29,6 +29,7 @@ import tempfile
 import time
 import urllib.parse
 import urllib.request
+import uuid
 
 import requests
 
@@ -80,6 +81,13 @@ class Config:
     ckan_jwt_secret: str
     ckan_ini_secret_name: str
 
+    # Test user for external automated tests (e.g. Naomi's ADR integration
+    # tests in GitHub Actions). Optional: skipped if the jti is unset.
+    test_user_token_jti: str | None
+    test_user_name: str
+    test_user_org: str
+    test_user_capacity: str
+
     # Slack
     slack_webhook: str | None
 
@@ -116,6 +124,10 @@ class Config:
             ckan_deployment=os.environ.get("CKAN_DEPLOYMENT", "deploy/ckan"),
             ckan_jwt_secret=req("CKAN_JWT_SECRET"),
             ckan_ini_secret_name=os.environ.get("CKAN_INI_SECRET_NAME", "ckan-ini-secrets"),
+            test_user_token_jti=os.environ.get("TEST_USER_TOKEN_JTI") or None,
+            test_user_name=os.environ.get("TEST_USER_NAME", "naomi-test"),
+            test_user_org=os.environ.get("TEST_USER_ORG", "naomi-development-team"),
+            test_user_capacity=os.environ.get("TEST_USER_CAPACITY", "editor"),
             slack_webhook=os.environ.get("SLACK_WEBHOOK_URL"),
         )
 
@@ -131,7 +143,7 @@ def run(cmd: list[str], **kw) -> subprocess.CompletedProcess:
 
 
 def _is_secret(s: str) -> bool:
-    return any(k in s for k in ("postgresql://", "?sv=", "client_secret"))
+    return any(k in s for k in ("postgresql://", "?sv=", "client_secret", "jti="))
 
 
 def pg_env(url: str, db_override: str | None = None) -> dict[str, str]:
@@ -507,16 +519,17 @@ def ckan_reindex(cfg: Config) -> None:
 
 # ---------- DataPusher token rotation ----------
 
-def _make_api_token(jwt_secret: str) -> tuple[str, str]:
+def _make_api_token(jwt_secret: str, jti: str | None = None) -> tuple[str, str]:
     """Generate a CKAN-compatible HS256 JWT API token.
 
     Replicates what `ckan user token add` produces: header.payload.sig with
     no expiry claim.  The jti is the DB row ID; the token string is what goes
-    in ckan.datapusher.api_token.
+    in ckan.datapusher.api_token. A fresh random jti is used unless one is
+    passed in.
 
     Returns (jti, token_string).
     """
-    jti = secrets.token_urlsafe(48)
+    jti = jti or secrets.token_urlsafe(48)
     header = base64.urlsafe_b64encode(
         json.dumps({"alg": "HS256", "typ": "JWT"}, separators=(",", ":")).encode()
     ).rstrip(b"=").decode()
@@ -579,6 +592,121 @@ def refresh_datapusher_token(cfg: Config) -> None:
     log.info("datapusher api token refreshed (jti=%s…)", jti[:16])
 
 
+# ---------- Test user ----------
+
+_SAFE_NAME = re.compile(r"^[a-z0-9_-]{2,100}$")
+_SAFE_JTI = re.compile(r"^[A-Za-z0-9_-]{32,}$")
+
+TEST_USER_TOKEN_NAME = "automated_tests_staging"
+
+
+def ensure_test_user(cfg: Config) -> None:
+    """Recreate the automated-test user and its API token after a DB restore.
+
+    The restore replaces staging's DB with prod's, so any user or token
+    created by hand on staging disappears every night. External test
+    suites (Naomi's ADR integration tests in GitHub Actions) need a token
+    that stays valid, so this:
+
+      1. Upserts the user (no password or email, so it can't log in
+         interactively; it only authenticates via the token).
+      2. Makes it a member of exactly one organisation, TEST_USER_ORG,
+         with TEST_USER_CAPACITY. Hint's tests assert the user can
+         update datasets in exactly one org, so other memberships are
+         removed.
+      3. Inserts an api_token row with the fixed TEST_USER_TOKEN_JTI.
+
+    CKAN authenticates a token by checking the JWT signature and then
+    looking up its jti, so a fixed jti means the token string in GitHub
+    secrets stays valid across restores (as long as the JWT secret is
+    unchanged). Print that token string with `sync.py test-user-token`.
+
+    Values go to psql as variables (:'name'), never by string formatting
+    into SQL; the regex checks are defence in depth and catch typos.
+    """
+    if not cfg.test_user_token_jti:
+        log.info("TEST_USER_TOKEN_JTI not set — skipping test user setup")
+        return
+    if not _SAFE_NAME.match(cfg.test_user_name) or not _SAFE_NAME.match(cfg.test_user_org):
+        raise ValueError("TEST_USER_NAME / TEST_USER_ORG must match [a-z0-9_-]")
+    if cfg.test_user_capacity not in ("member", "editor", "admin"):
+        raise ValueError(f"bad TEST_USER_CAPACITY {cfg.test_user_capacity!r}")
+    if not _SAFE_JTI.match(cfg.test_user_token_jti):
+        raise ValueError("TEST_USER_TOKEN_JTI must be url-safe base64, 32+ chars")
+
+    psql_vars = {
+        "user_name": cfg.test_user_name,
+        "org_name": cfg.test_user_org,
+        "capacity": cfg.test_user_capacity,
+        "jti": cfg.test_user_token_jti,
+        "token_name": TEST_USER_TOKEN_NAME,
+        "new_user_id": str(uuid.uuid4()),
+        "member_id": str(uuid.uuid4()),
+    }
+    var_args = [a for k, v in psql_vars.items() for a in ("-v", f"{k}={v}")]
+
+    # The org check is a separate step so a missing org fails loudly
+    # instead of silently inserting zero member rows.
+    org = subprocess.run(
+        ["psql", "-v", "ON_ERROR_STOP=1", "-tA", "-v", f"org_name={cfg.test_user_org}"],
+        input="""SELECT id FROM "group"
+                 WHERE name = :'org_name' AND is_organization AND state = 'active';""",
+        env=pg_env(cfg.staging_ckan_url), capture_output=True, text=True, check=True,
+    )
+    if not org.stdout.strip():
+        raise RuntimeError(f"organisation {cfg.test_user_org!r} not found on staging")
+
+    sql = """
+BEGIN;
+-- No ON CONFLICT: the restore can't rebuild the unique user_name_key index
+-- (prod has duplicate names), so there may be no constraint to target.
+UPDATE "user" SET state = 'active', sysadmin = false WHERE name = :'user_name';
+INSERT INTO "user" (id, name, fullname, created, state, sysadmin,
+                    activity_streams_email_notifications)
+SELECT :'new_user_id', :'user_name', 'Automated tests (staging)', now(),
+       'active', false, false
+ WHERE NOT EXISTS (SELECT 1 FROM "user" WHERE name = :'user_name');
+
+DELETE FROM member
+ WHERE table_name = 'user'
+   AND table_id = (SELECT id FROM "user" WHERE name = :'user_name');
+INSERT INTO member (id, table_name, table_id, capacity, group_id, state)
+SELECT :'member_id', 'user', u.id, :'capacity', g.id, 'active'
+  FROM "user" u, "group" g
+ WHERE u.name = :'user_name'
+   AND g.name = :'org_name' AND g.is_organization AND g.state = 'active';
+
+DELETE FROM api_token
+ WHERE id = :'jti'
+    OR (name = :'token_name'
+        AND user_id = (SELECT id FROM "user" WHERE name = :'user_name'));
+INSERT INTO api_token (id, name, user_id, created_at)
+SELECT :'jti', :'token_name', id, now() FROM "user" WHERE name = :'user_name';
+COMMIT;
+"""
+    run(["psql", "-v", "ON_ERROR_STOP=1", *var_args],
+        input=sql, text=True, env=pg_env(cfg.staging_ckan_url))
+    log.info("test user %s ready (%s of %s)",
+             cfg.test_user_name, cfg.test_user_capacity, cfg.test_user_org)
+
+
+def print_test_user_token() -> int:
+    """`sync.py test-user-token`: print the token string matching
+    TEST_USER_TOKEN_JTI, for storing as a GitHub Actions secret. Needs only
+    CKAN_JWT_SECRET and TEST_USER_TOKEN_JTI in the environment. Prints a
+    fresh jti to use if TEST_USER_TOKEN_JTI isn't set yet."""
+    secret = os.environ.get("CKAN_JWT_SECRET")
+    if not secret:
+        raise SystemExit("missing required env var: CKAN_JWT_SECRET")
+    jti = os.environ.get("TEST_USER_TOKEN_JTI")
+    if not jti:
+        jti = secrets.token_urlsafe(48)
+        print(f"TEST_USER_TOKEN_JTI={jti}  (add this to adr-sync-secrets)", file=sys.stderr)
+    _, token = _make_api_token(secret, jti)
+    print(token)
+    return 0
+
+
 # ---------- main ----------
 
 def main() -> int:
@@ -615,6 +743,13 @@ def main() -> int:
             pg_restore_from_blob(cfg, ckan_dump, cfg.staging_ckan_url, "ckan")
             pg_restore_from_blob(cfg, ds_dump, cfg.staging_ckan_url, "datastore")
             refresh_datapusher_token(cfg)
+            try:
+                ensure_test_user(cfg)
+            except Exception as e:
+                # Don't abort the rest of the sync (LFS, migrate, reindex)
+                # over the test user; just shout about it.
+                log.exception("test user setup failed")
+                slack(cfg, f"test user setup failed: {e}", level="WARN")
         finally:
             _scale(cfg, scaled, 1)
         azcopy_sync(
@@ -638,4 +773,6 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    if sys.argv[1:] == ["test-user-token"]:
+        sys.exit(print_test_user_token())
     sys.exit(main())
