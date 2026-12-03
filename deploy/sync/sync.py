@@ -675,15 +675,18 @@ COMMIT;
 def print_test_user_token() -> int:
     """`sync.py test-user-token`: print the token string matching
     TEST_USER_TOKEN_JTI, for storing as a GitHub Actions secret. Needs only
-    CKAN_JWT_SECRET and TEST_USER_TOKEN_JTI in the environment. Prints a
-    fresh jti to use if TEST_USER_TOKEN_JTI isn't set yet."""
+    CKAN_JWT_SECRET and TEST_USER_TOKEN_JTI in the environment; see
+    docs/nightly-sync.md for how to run it locally to print the API token."""
     secret = os.environ.get("CKAN_JWT_SECRET")
-    if not secret:
-        raise SystemExit("missing required env var: CKAN_JWT_SECRET")
     jti = os.environ.get("TEST_USER_TOKEN_JTI")
-    if not jti:
-        jti = secrets.token_urlsafe(48)
-        print(f"TEST_USER_TOKEN_JTI={jti}  (add this to adr-sync-secrets)", file=sys.stderr)
+    if not secret or not jti:
+        raise SystemExit(
+            "CKAN_JWT_SECRET and TEST_USER_TOKEN_JTI must both be set. "
+            "Generate a jti with: "
+            "python3 -c 'import secrets; print(secrets.token_urlsafe(48))'"
+        )
+    if not _SAFE_JTI.match(jti):
+        raise SystemExit("TEST_USER_TOKEN_JTI must be url-safe base64, 32+ chars")
     _, token = _make_api_token(secret, jti)
     print(token)
     return 0
