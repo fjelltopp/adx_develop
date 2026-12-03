@@ -613,16 +613,9 @@ def ensure_test_user(cfg: Config) -> None:
       2. Its membership of TEST_USER_ORG with TEST_USER_CAPACITY.
       3. An api_token row with the fixed TEST_USER_TOKEN_JTI.
 
-    Errors if the user already exists: after a restore that can only mean
-    a prod user has the same name, and we mustn't take it over.
+    Errors if the user already exists.
 
-    CKAN authenticates a token by checking the JWT signature and then
-    looking up its jti, so a fixed jti means the token string in GitHub
-    secrets stays valid across restores (as long as the JWT secret is
-    unchanged). Print that token string with `sync.py test-user-token`.
-
-    Values go to psql as variables (:'name'), never by string formatting
-    into SQL; the regex checks are defence in depth and catch typos.
+    Print that token string with `sync.py test-user-token`.
     """
     if not cfg.test_user_token_jti:
         log.info("TEST_USER_TOKEN_JTI not set — skipping test user setup")
@@ -736,7 +729,8 @@ def main() -> int:
                 ensure_test_user(cfg)
             except Exception as e:
                 # Don't abort the rest of the sync (LFS, migrate, reindex)
-                # over the test user; just shout about it.
+                # over the test user; but warn us so we can fix it for
+                # tomorrow. This will only cause Naomi CI to fail.
                 log.exception("test user setup failed")
                 slack(cfg, f"test user setup failed: {e}", level="WARN")
         finally:
