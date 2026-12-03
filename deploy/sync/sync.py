@@ -601,20 +601,20 @@ TEST_USER_TOKEN_NAME = "automated_tests_staging"
 
 
 def ensure_test_user(cfg: Config) -> None:
-    """Recreate the automated-test user and its API token after a DB restore.
+    """Create the automated-test user and its API token after a DB restore.
 
     The restore replaces staging's DB with prod's, so any user or token
     created by hand on staging disappears every night. External test
     suites (Naomi's ADR integration tests in GitHub Actions) need a token
-    that stays valid, so this:
+    that stays valid, so this inserts into the freshly restored DB:
 
-      1. Upserts the user (no password or email, so it can't log in
+      1. The user (no password or email, so it can't log in
          interactively; it only authenticates via the token).
-      2. Makes it a member of exactly one organisation, TEST_USER_ORG,
-         with TEST_USER_CAPACITY. Hint's tests assert the user can
-         update datasets in exactly one org, so other memberships are
-         removed.
-      3. Inserts an api_token row with the fixed TEST_USER_TOKEN_JTI.
+      2. Its membership of TEST_USER_ORG with TEST_USER_CAPACITY.
+      3. An api_token row with the fixed TEST_USER_TOKEN_JTI.
+
+    Errors if the user already exists: after a restore that can only mean
+    a prod user has the same name, and we mustn't take it over.
 
     CKAN authenticates a token by checking the JWT signature and then
     looking up its jti, so a fixed jti means the token string in GitHub
@@ -634,59 +634,48 @@ def ensure_test_user(cfg: Config) -> None:
     if not _SAFE_JTI.match(cfg.test_user_token_jti):
         raise ValueError("TEST_USER_TOKEN_JTI must be url-safe base64, 32+ chars")
 
+    env = pg_env(cfg.staging_ckan_url)
+    check = run(
+        ["psql", "-v", "ON_ERROR_STOP=1", "-tA", "-F", ",",
+         "-v", f"org_name={cfg.test_user_org}",
+         "-v", f"user_name={cfg.test_user_name}"],
+        input="""SELECT (SELECT id FROM "group"
+                          WHERE name = :'org_name' AND is_organization
+                            AND state = 'active'),
+                        (SELECT count(*) FROM "user" WHERE name = :'user_name');""",
+        env=env, capture_output=True, text=True,
+    )
+    org_id, user_count = check.stdout.strip().split(",")
+    if not org_id:
+        raise RuntimeError(f"organisation {cfg.test_user_org!r} not found on staging")
+    if int(user_count):
+        raise RuntimeError(f"user {cfg.test_user_name!r} already exists on staging")
+
     psql_vars = {
+        "user_id": str(uuid.uuid4()),
         "user_name": cfg.test_user_name,
-        "org_name": cfg.test_user_org,
+        "member_id": str(uuid.uuid4()),
+        "org_id": org_id,
         "capacity": cfg.test_user_capacity,
         "jti": cfg.test_user_token_jti,
         "token_name": TEST_USER_TOKEN_NAME,
-        "new_user_id": str(uuid.uuid4()),
-        "member_id": str(uuid.uuid4()),
     }
     var_args = [a for k, v in psql_vars.items() for a in ("-v", f"{k}={v}")]
-
-    # The org check is a separate step so a missing org fails loudly
-    # instead of silently inserting zero member rows.
-    org = subprocess.run(
-        ["psql", "-v", "ON_ERROR_STOP=1", "-tA", "-v", f"org_name={cfg.test_user_org}"],
-        input="""SELECT id FROM "group"
-                 WHERE name = :'org_name' AND is_organization AND state = 'active';""",
-        env=pg_env(cfg.staging_ckan_url), capture_output=True, text=True, check=True,
-    )
-    if not org.stdout.strip():
-        raise RuntimeError(f"organisation {cfg.test_user_org!r} not found on staging")
-
     sql = """
 BEGIN;
--- No ON CONFLICT: the restore can't rebuild the unique user_name_key index
--- (prod has duplicate names), so there may be no constraint to target.
-UPDATE "user" SET state = 'active', sysadmin = false WHERE name = :'user_name';
 INSERT INTO "user" (id, name, fullname, created, state, sysadmin,
                     activity_streams_email_notifications)
-SELECT :'new_user_id', :'user_name', 'Automated tests (staging)', now(),
-       'active', false, false
- WHERE NOT EXISTS (SELECT 1 FROM "user" WHERE name = :'user_name');
-
-DELETE FROM member
- WHERE table_name = 'user'
-   AND table_id = (SELECT id FROM "user" WHERE name = :'user_name');
+VALUES (:'user_id', :'user_name', 'Automated tests (staging)', now(),
+        'active', false, false);
 INSERT INTO member (id, table_name, table_id, capacity, group_id, state)
-SELECT :'member_id', 'user', u.id, :'capacity', g.id, 'active'
-  FROM "user" u, "group" g
- WHERE u.name = :'user_name'
-   AND g.name = :'org_name' AND g.is_organization AND g.state = 'active';
-
-DELETE FROM api_token
- WHERE id = :'jti'
-    OR (name = :'token_name'
-        AND user_id = (SELECT id FROM "user" WHERE name = :'user_name'));
+VALUES (:'member_id', 'user', :'user_id', :'capacity', :'org_id', 'active');
 INSERT INTO api_token (id, name, user_id, created_at)
-SELECT :'jti', :'token_name', id, now() FROM "user" WHERE name = :'user_name';
+VALUES (:'jti', :'token_name', :'user_id', now());
 COMMIT;
 """
     run(["psql", "-v", "ON_ERROR_STOP=1", *var_args],
-        input=sql, text=True, env=pg_env(cfg.staging_ckan_url))
-    log.info("test user %s ready (%s of %s)",
+        input=sql, text=True, env=env)
+    log.info("test user %s created (%s of %s)",
              cfg.test_user_name, cfg.test_user_capacity, cfg.test_user_org)
 
 
