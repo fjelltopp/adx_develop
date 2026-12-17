@@ -31,7 +31,15 @@ kubectl create job --from=cronjob/adr-sync adr-sync-manual-$(date +%s) -n adr-s
 kubectl logs -f -l job-name=adr-sync-manual-... -n adr-s
 ```
 
-### Automated-test user
+### Deploying the job
+
+To deploy changes to the cron job you need to rebuild and push the `adr-sync` image. You can do this on Azure via
+
+```bash
+az acr build -r adracr -t adr-sync:latest -f deploy/sync/Dockerfile.sync deploy/sync
+```
+
+### Automated test user
 
 Naomi's ADR integration tests (hint's `ADR_TEST_KEY` GitHub Actions secret) run against staging and need an API token that survives the nightly restore. A token created by hand on staging doesn't survive: the restore replaces staging's database with prod's, so its user and `api_token` row disappear. Prod's own tokens don't work on staging either, because each environment signs tokens with its own JWT secret.
 
@@ -45,7 +53,7 @@ CKAN authenticates a token by checking its signature with the JWT secret and the
 
 The user, org and role can be changed by adding `TEST_USER_NAME`, `TEST_USER_ORG` and `TEST_USER_CAPACITY` to `adr-sync-secrets`. If `TEST_USER_TOKEN_JTI` is unset, the step is skipped. If the step fails (e.g. the org doesn't exist, or a prod user already has that name), the sync logs it, posts a WARN to Slack and carries on. Only Naomi's ADR tests are affected.
 
-#### Setting it up
+#### Rotating the automated test user key
 
 1. Merge the code, then rebuild and push the `adr-sync` image so the cronjob picks it up (it pulls `:latest`). For example:
 
